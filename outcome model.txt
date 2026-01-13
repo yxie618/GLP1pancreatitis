@@ -1,0 +1,247 @@
+
+data glp1 su;
+set glp1.cohort_tvweight;
+
+if group="GLP1" then output GLP1;
+else output su;
+drop outcomedate event;
+run;
+
+data glp1;
+merge glp1(in=a) glp1event(keep=scrssn &eventlist);
+by scrssn;
+if a;
+if _X2<=12;
+run;
+
+
+data su;
+merge su(in=a) suevent(keep=scrssn   &eventlist);
+by scrssn;
+if a;
+if _X2<=12;
+run;
+
+
+
+%macro knotpp4(outcomedef);
+
+data model;
+set glp1 su;
+if startdate<=&outcomedef  and stopdate>=&outcomedef then event=1;
+else event=0;
+
+if startdate>&outcomedef and &outcomedef ^=. then delete;
+
+/**for ITT***/
+*finalwt=baselinewt;
+
+/**for PP***/
+finalwt=tvwt;
+
+_X2=i+1;
+if group="SU" then cont=0;
+
+drop _X3 _X4;
+run;
+
+
+proc glimmix data=model outdesign=model2 nofit;
+
+effect  _X2sp=spline(  _X2 /naturalcubic details basis=tpf(noint) knotmethod=list(2 4 8 10)) ;
+
+model startdate= _X2sp;
+run;
+
+
+ods output parameterestimates=pe covb=cov modelfit=fit;
+proc genmod data=model2;
+class scrssn   cont  /ref=first;
+model event(ref="0")= _X2 _X3  _X4
+ cont*_X2 cont*_X3  cont*_X4
+ /link=logit dist=bin covb;
+ weight finalwt;
+run;
+
+
+
+data label;
+set pe;
+where estimate^=0 and parameter^="Scale";
+run;
+
+%let np=7;
+
+data pe1;
+set pe;
+where estimate^=0 and parameter^="Scale";;
+retain beta1-beta&np;
+array beta[&np ] beta1-beta&np;
+_type_='PARMS';
+_name_='time';
+beta[_n_]=estimate;
+
+if _n_=&np then output;
+keep  beta1-beta&np   _type_ _name_;
+run;
+
+
+data cov1;
+set cov;
+length _name_ $128.;
+_type_='COV';
+
+run;
+
+
+
+proc iml;
+use cov1;
+read all var _all_ into cov2;
+use pe1;
+read all var _all_ into pe2;
+Numsamples=1000;
+call randseed(12);
+X=randnormal(numsamples,pe2,cov2);
+create zzz from x;
+append from x;
+close zzz;
+quit;
+
+
+
+data label1;
+set label; if level1="" then level1=Parameter;
+old_name=compress("col"||put(_n_,2.1));
+new_name=compress(translate(Parameter,"_","*"));
+keep old_name new_name;
+run;
+
+proc sql noprint;
+select catx("=", old_name,new_name) into : rename_list SEPARATED by ' '
+from label1;
+quit;
+
+
+
+ proc datasets library=work nolist;
+ modify zzz;
+ rename &rename_list;
+ quit;
+
+data zzz;
+set zzz;
+rnum=_n_;
+z=1;
+
+run;
+
+proc sort data=model2 out=time(keep=_X2 _X3 _X4) nodupkey;
+by _X22;
+run;
+
+data time;
+set time;
+rename _X2=time1 _X3=time2 _X4=time3;
+z=1;run;
+
+proc sql;
+create table zzz1 as
+select a.*, b.* from 
+zzz as a, time as b 
+where a.z=b.z;
+quit;
+
+proc sort data=zzz1;
+by rnum time1;
+run;
+
+
+
+data SUrate;
+set zzz1;
+by rnum time1;
+su_hz=exp(intercept+time1*_X2+time2*_X3+time3*_X4);
+su_hz=su_hz/(1+su_hz);
+
+retain su_sur;
+if first.rnum then su_sur=1;
+su_sur=su_sur*(1-su_hz);
+
+
+cont_hz=exp(intercept+time1*_X2+time2*_X3+time3*_X4+_X22_cont*time1 +_X3_cont*time2+_X4_cont*time3);
+
+cont_hz=cont_hz/(1+cont_hz);
+
+retain cont_sur;
+if first.rnum then cont_sur=1;
+cont_sur=cont_sur*(1-cont_hz);
+
+su_rate=(1-su_sur);
+cont_rate=(1-cont_sur);
+
+run;
+
+
+data SUrate1;
+set SUrate;
+retain prior_susur prior_contsur;
+if time1=1 then do;
+su_instantrate=1-su_sur; cont_instantrate=1-cont_sur;
+end;
+
+else do;
+su_instantrate=(prior_susur-su_sur)/prior_susur;
+cont_instantrate=(prior_contsur-cont_sur)/prior_contsur;
+end;
+
+prior_susur=su_sur; prior_contsur=cont_sur;
+
+su_rate=su_rate*100000;
+cont_rate=cont_rate*100000;
+su_instantrate=su_instantrate*100000;
+cont_instantrate=cont_instantrate*100000;
+
+diff=cont_rate-su_rate;
+
+diff_instantrate=cont_instantrate-su_instantrate;
+run;
+
+proc univariate data=SUrate1 noprint;
+var su_rate cont_rate su_instantrate cont_instantrate  diff diff_instantrate;
+class time1;
+output out=ci pctlpts=2.5 50 97.5 pctlpre=su_rate cont_rate su_instantrate 
+cont_instantrate  diff diff_instantrate;
+run;
+
+
+
+data CI2;
+set ci;
+length name $64.;
+su_rate=catx("",round(su_rate50,0.01),"(",round(su_rate2_5,0.01),",",round(su_rate97_5,0.01),")");
+cont_rate=catx("",round(cont_rate50,0.01),"(",round(cont_rate2_5,0.01),",",round(cont_rate97_5,0.01),")");
+su_instantrate=catx("",round(su_instantrate50,0.01),"(",round(su_instantrate2_5,0.01),",",round(su_instantrate97_5,0.01),")");
+cont_instantrate=catx("",round(cont_instantrate50,0.01),"(",round(cont_instantrate2_5,0.01),",",round(cont_instantrate97_5,0.01),")");
+
+diff=catx("",round(diff50,0.01),"(",round(diff2_5,0.01),",",round(diff97_5,0.01),")");
+diff_instantrate=catx("",round(diff_instantrate50,0.01),"(",round(diff_instantrate2_5,0.01),",",round(diff_instantrate97_5,0.01),")");
+
+name="&outcomedef";
+bic=&bic;
+keep name su_rate cont_rate su_instantrate cont_instantrate diff diff_instantrate time1 bic;
+run;
+
+
+data glp1.result_pp;
+set glp1.result_pp ci2;
+run;
+
+
+
+%mend;
+
+data glp1.result_pp;
+set _null_;
+run;
+

@@ -1,0 +1,283 @@
+
+data glp1;
+merge glp1.cohort_glp1 (in=a where=(exclude=0)) glp1.hxicd10_glp1;
+by scrssn;
+if a;
+if &cri;
+run;
+
+
+data su;
+merge glp1.cohort_su (in=a where=(exclude=0)) glp1.hxicd10_su ;
+by scrssn;
+if a;
+if &cri;
+run;
+
+data cohort;
+set glp1 su;
+run;
+
+
+
+
+
+proc logistic data=formodel ;
+class sex race smoke urh group  vamc/ref=first;
+model group(event="GLP1")=&baselinecov hxmet_dur*hxmet hxdpp4_dur*hxdpp4 hxsglt2_dur*hxsglt2 hxsu_dur*hxsu hxtzd_dur*hxtzd hxinsulin_dur*hxinsulin
+; 
+output out=ps pred=ps;
+run;
+
+
+
+
+
+proc freq data=ps;
+table group/out=freq;
+run;
+
+data freq;
+set freq;
+percent=percent/100;
+if index(group,"GLP1") then call symput("g1",percent);
+if index(group,"SU") then call symput("g2",percent);
+run;
+
+data ps;
+set ps;
+*if index(group,"GLP1") then sw=&g1;
+if index(group,"SU") then  sw=(&g1)/(1-&g1);
+*if index(group,"GLP1") then iptw=1/(1-ps);
+if index(group,"SU") then iptw=(ps)/(1-ps);
+siptw=sw*iptw;
+if index(group,"GLP1") then do;
+iptw=1;siptw=1;
+end;
+run;
+
+
+proc univariate data=ps ;
+
+var iptw;
+output out=trun pctlpre=trun pctlpts=1 99 pctlname=a b;
+where index(group,"SU");
+run;
+
+
+data trun;
+set trun;
+ call symput("tc_l",truna);
+ call symput("tc_h",trunb);
+run;
+
+data ps1;
+set ps;
+if index(group,"SU") then do;
+if iptw>&tc_h then attwt=&tc_h ;
+else if iptw<&tc_l then attwt=&tc_l ;
+else attwt=iptw;
+end;
+else do;
+attwt=1;
+end;
+run;
+
+
+data glp1.baseline_2armwt_&outname;
+set ps1;
+run;
+
+/***continue use**/
+
+data glp1list;
+set glp1.baseline_2armwt_&outname;
+where group="GLP1";
+keep scrssn;
+run;
+
+proc sort data=glp1list;
+by scrssn;
+run;
+
+
+data tvcohort;
+merge glp1.cohort_glp1_tv90_prev(in=a) glp1list(in=b);
+by scrssn;
+if a and b;
+
+gapdate=min(interrupt_90D,discont_90D);
+if stopdate>=gapdate>=startdate then gap_event=1;
+else gap_event=0;
+if gapdate^=. and gapdate<startdate then gap_event=.;
+
+run;
+
+proc freq data=tvcohort;
+table timepoint*gap_event/missing;
+run;
+
+
+
+data glp1;
+merge glp1.cohort_glp1 (in=a where=(exclude=0)) glp1.hxicd10_glp1  glp1list(in=b);
+by scrssn;
+if a and b;
+run;
+
+/***predict based on only T0 charecterisitcs**/
+data tvcohort1;
+set tvcohort;
+keep scrssn start startdate stop stopdate timepoint t0 censor event  gapdate gap_event  ;
+run;
+
+data tvcohort1;
+merge tvcohort1(in=a) glp1;
+by scrssn;
+if a;
+if gap_event^=.;
+run;
+
+
+
+
+data baselineps;
+set formodel;
+array oldname[&an ]&baselinecov ;
+array newname [&an] name1-name&an;
+do i=1 to &an;
+newname[i]=oldname[i];
+end;
+drop &baselinecov;
+run;
+
+
+
+proc sort data=baselineps;
+by scrssn startdate;
+run;
+
+
+/**model TV interrupt***/
+
+/**note: the TV value will be updated to the same variable**/
+data tvcohort;
+merge  baselineps glp1.cohort_glp1_tv90_prev (in=a);
+by scrssn startdate;
+if a;
+gapdate=min(interrupt_90D,discont_90D);
+if stopdate>=gapdate>=startdate then gap_event=1;
+else gap_event=0;
+if gapdate^=. and gapdate<startdate then gap_event=.;
+
+if gap_event^=.;
+
+run;
+
+
+
+
+
+proc logistic data=formodel;
+class sex race smoke urh  prescribeclinic glp1type  /ref=first;
+model  gap_event(event="1")= &baselinecov &tvcov1;
+output out=tvps pred=tvps;
+run;
+
+
+proc freq data=tvps;
+table gap_event/out=freq;
+run;
+
+data freq;
+set freq;
+if gap_event=0 then call symput("c0",percent/100);
+if gap_event=1 then call symput("c1",percent/100);
+run;
+
+
+
+data tvps1;
+set tvps ;
+if gap_event=0 then do;
+tviw=1/(1-tvps);
+stviw=&c0 /(1-tvps);
+end ;
+if gap_event=1 then do;
+tviw=1/(tvps);
+stviw=&c1 /(tvps);
+end ;
+run;
+
+
+
+proc sort data=tvps1;
+by scrssn startdate;
+run;
+
+
+
+data tvps1;
+set tvps1;
+by scrssn startdate;
+
+retain cumsiwwt cumiwwt;
+
+if first.scrssn then do;
+cumsiwwt=stviw;
+cumiwwt=tviw;
+end;
+else do;
+cumsiwwt=cumsiwwt*stviw;
+cumiwwt=cumiwwt*tviw;
+end;
+rename tvps=tvips;
+run;
+
+
+data tvcohort;
+merge glp1.cohort_glp1_tv90_prev(in=a) glp1list(in=b);
+by scrssn;
+if a and b;
+run;
+
+
+data tvps2;
+merge tvcohort(in=a) tvps1(keep=scrssn startdate tvips tviw stviw cumsiwwt cumiwwt);
+by scrssn startdate;
+if a;
+
+
+run;
+
+
+
+data tvps2;
+set tvps2;
+by scrssn startdate;
+retain prior_cumsiwwt prior_cumiwwt;
+
+if first.scrssn then do;
+prior_cumsiwwt=cumsiwwt;
+prior_cumiwwt=cumiwwt;
+end;
+
+if cumsiwwt ^=. then do;
+prior_cumsiwwt=cumsiwwt;
+prior_cumiwwt=cumiwwt;
+end;
+
+if cumsiwwt=. then do;
+cumsiwwt=prior_cumsiwwt;
+cumiwwt=prior_cumiwwt;
+end;
+
+
+run;
+
+
+data glp1.cohort_glp1_tv_&outname;
+set tvps2;
+drop prior_cumiwwt prior_cumsiwwt;
+run;
+
